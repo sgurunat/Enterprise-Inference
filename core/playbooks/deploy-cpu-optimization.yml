@@ -2,26 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-- name: Deploy CPU Optimization (NRI Balloon Policy Only)
+- name: Deploy Advanced CPU Optimization (Multi-Model NRI Balloon Policy)
   hosts: "{{ inference_delegate | default('kube_control_plane') }}"
   gather_facts: true
   run_once: true
   vars_files:
     - "{{ lookup('env', 'PWD') }}/config/vars/inference_llm_models.yml"
+    - "{{ lookup('env', 'PWD') }}/inventory/metadata/vars/model_benchmark_config.yml"
+    - "{{ lookup('env', 'PWD') }}/inventory/metadata/vars/reserved_cpu_config.yml"
     - "{{ lookup('env', 'PWD') }}/config/inference_env.yml"
   vars:
     cpu_playbook: "{{ cpu_playbook | default('false') }}"
+    use_advanced_balloon_policy: true
 
   tasks:
-    - name: Display CPU optimization deployment info
+    - name: Display advanced CPU optimization deployment info
       debug:
         msg:
           - "==================================================================="
-          - "Deploying NRI Balloon Policy for CPU Optimization"
+          - "Advanced CPU Optimization Deployment"
+          - "==================================================================="
+          - "Strategy: Multi-Model NRI Balloon Policy"
+          - "Features:"
+          - "  ✓ Dynamic balloon type generation (tp1/tp2/tp4/tp8)"
+          - "  ✓ Profile-based CPU reservation"
+          - "  ✓ NUMA-balanced CPU allocation"
+          - "  ✓ Topology-aware configuration"
           - "==================================================================="
           - "CPU Deployment: {{ cpu_playbook }}"
-          - "Target: NRI balloon policy deployment only"
-          - "Note: Topology detection and model configuration handled in model deployment"
+          - "Models to Deploy: {{ model_name_list | default('N/A') }}"
           - "==================================================================="
       tags: always
 
@@ -29,7 +38,7 @@
       ansible.builtin.debug:
         msg:
           - "==================================================================="
-          - "Skipping NRI Balloon Policy Deployment"
+          - "Skipping Advanced CPU Optimization"
           - "==================================================================="
           - "Reason: GPU deployment detected (cpu_playbook != 'true')"
           - "NRI balloon policy is only needed for CPU-based model deployments"
@@ -38,24 +47,65 @@
       tags:
         - install
 
-    - name: Deploy NRI Balloon Policy
+    - name: Deploy Advanced CPU Optimization
       when: cpu_playbook == 'true'
       block:
-        - name: Deploy generic NRI CPU balloon policy
+        # Step 1: Generate dynamic balloon types based on node topology
+        - name: Generate advanced balloon types
           ansible.builtin.include_role:
             name: nri_cpu_balloons
+            tasks_from: generate_balloon_types.yaml
           tags:
             - install
 
-        - name: Display NRI balloon policy deployment completion
+        # Step 2: Calculate component-based reserved CPUs
+        - name: Calculate advanced reserved CPUs
+          ansible.builtin.include_role:
+            name: utils
+            tasks_from: compute_advanced_reserved_cpus.yaml
+          tags:
+            - install
+
+        # Step 3: Deploy advanced NRI balloon policy
+        - name: Deploy advanced multi-TP NRI balloon policy
+          ansible.builtin.include_role:
+            name: nri_cpu_balloons
+          vars:
+            use_advanced_balloon_policy: true
+          tags:
+            - install
+
+        # Step 4: Display deployment summary
+        - name: Display advanced CPU optimization deployment summary
           debug:
             msg:
               - "==================================================================="
-              - "NRI Balloon Policy Deployment Complete"
+              - "Advanced CPU Optimization Deployment Complete"
               - "==================================================================="
-              - "✓ NRI balloon policy deployed and configured"
-              - "✓ Ready for CPU-optimized model deployments"
-              - "Note: Model-specific optimization happens during model deployment"
+              - "System Topology:"
+              - "  Total CPUs: {{ nri_detected_total_cpus | default('N/A') }}"
+              - "  NUMA Nodes: {{ nri_detected_numa_nodes | default('N/A') }}"
+              - "  Max TP Size: {{ nri_max_tp_size | default('N/A') }}"
+              - ""
+              - "CPU Allocation:"
+              - "  Deployment Profile: {{ nri_deployment_profile | default('N/A') }}"
+              - "  Reserved CPUs: {{ nri_actual_reserved_count | default('N/A') }}"
+              - "  Reserved CPU List: {{ nri_reserved_cpu_list | default('N/A') }}"
+              - "  Workload CPUs: {{ nri_workload_cpus | default('N/A') }}"
+              - ""
+              - "Balloon Types Generated:"
+              - "  ✓ vllm-balloon-tp1 (1 NUMA node)"
+              - "  ✓ vllm-balloon-tp2 (2 NUMA nodes)"
+              - "  ✓ vllm-balloon-tp4 (4 NUMA nodes) [if available]"
+              - "  ✓ vllm-balloon-tp8 (8 NUMA nodes) [if available]"
+              - "  ✓ default (non-model workloads)"
+              - "  ✓ reserved (system overhead)"
+              - ""
+              - "NRI Policy Status: ✓ Deployed"
+              - "Ready for multi-model CPU-optimized deployments"
               - "==================================================================="
+          tags:
+            - install
+
       tags:
         - install

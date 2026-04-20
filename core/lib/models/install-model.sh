@@ -2,7 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 deploy_inference_llm_models_playbook() {
-    echo "Deploying Inference LLM Models playbook..."    
+    echo "Deploying Inference LLM Models playbook..."
+
+    # Initialize optional variables that may not be in config
+    aws_certificate_arn="${aws_certificate_arn:-}"
+    huggingface_model_id="${huggingface_model_id:-}"
+    hugging_face_model_deployment="${hugging_face_model_deployment:-false}"
+    huggingface_model_deployment_name="${huggingface_model_deployment_name:-}"
+    huggingface_tensor_parellel_size="${huggingface_tensor_parellel_size:-1}"
+    deploy_inference_llm_models_playbook="${deploy_inference_llm_models_playbook:-true}"    
     install_true="true"
     enable_cpu_balloons="false"
     
@@ -38,10 +46,12 @@ deploy_inference_llm_models_playbook() {
         vllm_metrics_enabled="false"        
     fi
 
-    if [[ "$gaudi_platform" == "gaudi2" ]]; then
+    if [[ "${gaudi_platform:-}" == "gaudi2" ]]; then
         gaudi_values_file=$gaudi2_values_file_path
-    elif [[ "$gaudi_platform" == "gaudi3" ]]; then
+    elif [[ "${gaudi_platform:-}" == "gaudi3" ]]; then
         gaudi_values_file=$gaudi3_values_file_path
+    else
+        gaudi_values_file=""  # CPU deployment, no Gaudi values file
     fi    
 
     echo "Ingress based Deployment: $ingress_enabled"
@@ -82,19 +92,32 @@ deploy_inference_llm_models_playbook() {
 }
 
 add_model() {
-    read_config_file "$@"        
-    prompt_for_input "$@"  
-    skip_check="true"  
+    read_config_file "$@"
+    prompt_for_input "$@"
+    skip_check="true"
+    deploy_inference_llm_models_playbook="${deploy_inference_llm_models_playbook:-true}"
     if [ -z "$cluster_url" ] || [ -z "$cert_file" ] || [ -z "$key_file" ] || [ -z "$keycloak_client_id" ] || [ -z "$keycloak_admin_user" ] || [ -z "$keycloak_admin_password" ] || [ -z "$hugging_face_token" ] || [ -z "$models" ]; then
         echo "Some required arguments are missing. Prompting for input..."
         prompt_for_input "$@"
-    fi    
+    fi
     model_name_list=$(get_model_names)
     if [ -z "$model_name_list" ]; then
         echo "No models provided. Exiting..."
         exit 1
     fi
     echo "Deploying models: $model_name_list"
+
+    # CPU requirement validation (fail-fast before deployment)
+    if [ "$cpu_or_gpu" = "c" ] && [ -n "$model_name_list" ]; then
+        echo "${BLUE}[INFO]${NC} Running CPU requirement pre-flight validation..."
+        if [ -f "$SCRIPT_DIR/lib/models/validate-cpu-requirements.sh" ]; then
+            source "$SCRIPT_DIR/lib/models/validate-cpu-requirements.sh"
+            validate_cpu_requirements_for_models "$model_name_list" "$cpu_or_gpu"
+        else
+            echo "${YELLOW}[WARNING]${NC} CPU validation script not found, skipping validation"
+        fi
+    fi
+
     if [ -n "$models" ]; then
         read -p "${YELLOW}NOTICE: You are initiating a model deployment. This will create the required services. Do you wish to continue? (y/n) ${NC}" -r user_response
         echo ""

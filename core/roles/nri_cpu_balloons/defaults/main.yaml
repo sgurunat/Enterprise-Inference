@@ -21,7 +21,7 @@ generic_balloon:
   policy_settings:
     preferIsolCpus: false
     preferNewBalloons: true
-    hideHyperthreads: false
+    hideHyperthreads: true
 
 # System reserved CPU percentage (for single node clusters)
 system_reserved_cpu_percent: 50

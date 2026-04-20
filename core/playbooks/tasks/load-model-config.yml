@@ -1,0 +1,73 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+---
+###############################################################################
+# Task: load-model-config.yml
+# Description: Load model configuration from model_benchmark_config.yml
+#              This provides SINGLE SOURCE OF TRUTH for CPU/TP/PP values
+# Usage: import_tasks with vars.model_id set
+###############################################################################
+
+- name: Load model configuration from benchmark database
+  block:
+    - name: Validate model_id is provided
+      ansible.builtin.assert:
+        that:
+          - model_id is defined
+          - model_id | length > 0
+        fail_msg: "model_id must be provided to load model configuration"
+        success_msg: "Loading configuration for model: {{ model_id }}"
+
+    - name: Generate Helm overrides from model config
+      ansible.builtin.shell: |
+        set -euo pipefail
+        source "{{ lookup('env', 'PWD') }}/lib/models/get-model-helm-overrides.sh"
+        get_model_helm_overrides "{{ model_id }}"
+      args:
+        executable: /bin/bash
+      register: model_helm_overrides_output
+      changed_when: false
+      failed_when: model_helm_overrides_output.rc != 0
+
+    - name: Parse model configuration from helper script output
+      ansible.builtin.set_fact:
+        model_optimal_cpu_cores: "{{ model_helm_overrides_output.stdout_lines | select('match', '^--set optimal_cpu_cores=.*') | first | regex_replace('^--set optimal_cpu_cores=', '') }}"
+        model_tensor_parallel_size: "{{ model_helm_overrides_output.stdout_lines | select('match', '^--set tensor_parallel_size=.*') | first | regex_replace('^--set tensor_parallel_size=', '') }}"
+        model_pipeline_parallel_size: "{{ model_helm_overrides_output.stdout_lines | select('match', '^--set pipeline_parallel_size=.*') | first | regex_replace('^--set pipeline_parallel_size=', '') }}"
+        model_data_parallel_size: "{{ model_helm_overrides_output.stdout_lines | select('match', '^--set data_parallel_size=.*') | first | regex_replace('^--set data_parallel_size=', '') }}"
+        model_memory: "{{ model_helm_overrides_output.stdout_lines | select('match', '^--set memory=.*') | first | regex_replace('^--set memory=', '') }}"
+        model_cpu_balloon_annotation: "{{ model_helm_overrides_output.stdout_lines | select('match', '^--set cpu_balloon_annotation=.*') | first | regex_replace('^--set cpu_balloon_annotation=', '') }}"
+
+    - name: Display loaded model configuration
+      ansible.builtin.debug:
+        msg:
+          - "=========================================================="
+          - "Model Configuration Loaded (from model_benchmark_config.yml)"
+          - "=========================================================="
+          - "Model ID: {{ model_id }}"
+          - "CPU Cores: {{ model_optimal_cpu_cores }}"
+          - "Tensor Parallel: {{ model_tensor_parallel_size }}"
+          - "Pipeline Parallel: {{ model_pipeline_parallel_size }}"
+          - "Data Parallel (Replicas): {{ model_data_parallel_size }}"
+          - "Memory: {{ model_memory }}"
+          - "Balloon Annotation: {{ model_cpu_balloon_annotation }}"
+          - "=========================================================="
+      run_once: true
+
+  rescue:
+    - name: Warn about configuration load failure
+      ansible.builtin.debug:
+        msg:
+          - "WARNING: Failed to load model configuration from benchmark database"
+          - "Model: {{ model_id }}"
+          - "Using default/existing values"
+      run_once: true
+
+    - name: Set fallback default values
+      ansible.builtin.set_fact:
+        model_optimal_cpu_cores: "{{ optimal_balloon_config.workload_cpus | default(48) }}"
+        model_tensor_parallel_size: "{{ tensor_parallel_size | default(2) }}"
+        model_pipeline_parallel_size: "{{ pipeline_parallel_size | default(1) }}"
+        model_data_parallel_size: "{{ data_parallel_size | default(1) }}"
+        model_memory: "{{ optimal_memory_gb | default(32) }}Gi"
+        model_cpu_balloon_annotation: "vllm-balloon-tp{{ tensor_parallel_size | default(2) }}"

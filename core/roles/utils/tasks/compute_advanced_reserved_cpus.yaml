@@ -1,0 +1,273 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Compute reserved CPUs using advanced profile-based logic
+# Replaces hardcoded 8 CPU reservation with component-based calculation
+
+- name: Find base directory
+  ansible.builtin.set_fact:
+    base_dir: "{{ role_path.split('/roles/')[0] }}"
+  tags: install
+
+- name: Load reserved CPU configuration
+  ansible.builtin.include_vars:
+    file: "{{ base_dir }}/config/vars/reserved_cpu_config.yml"
+  tags: install
+
+- name: Find inference-config.cfg file
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ base_dir }}/inventory/inference-config.cfg"
+    - "{{ base_dir }}/../inventory/inference-config.cfg"
+    - "/home/general/ei-dev/core/inventory/inference-config.cfg"
+  register: config_file_check
+  tags: install
+
+- name: Set config file path
+  ansible.builtin.set_fact:
+    inference_config_path: "{{ item.item }}"
+  when: item.stat.exists
+  loop: "{{ config_file_check.results }}"
+  tags: install
+
+- name: Read inference-config.cfg to detect deployed components
+  ansible.builtin.slurp:
+    src: "{{ inference_config_path }}"
+  register: inference_config_raw
+  ignore_errors: true
+  when: inference_config_path is defined
+  tags: install
+
+- name: Parse inference config for deployed components
+  ansible.builtin.set_fact:
+    config_dict: "{{ dict((inference_config_raw.content | b64decode).split('\n') | select('match', '^[^#].*=.*') | map('regex_replace', '^(.*)=(.*)$', '\\1|||\\2') | map('split', '|||') | list) }}"
+  when: inference_config_raw is succeeded
+  tags: install
+
+- name: Detect Keycloak deployment
+  kubernetes.core.k8s_info:
+    kind: StatefulSet
+    namespace: default
+    name: keycloak
+  register: keycloak_check
+  ignore_errors: true
+  tags: install
+
+- name: Detect APISIX deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: auth-apisix
+    label_selectors:
+      - app.kubernetes.io/name=apisix
+  register: apisix_check
+  ignore_errors: true
+  tags: install
+
+- name: Detect GenAI Gateway deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: default
+    label_selectors:
+      - app.kubernetes.io/name=litellm
+  register: genai_gateway_check
+  ignore_errors: true
+  tags: install
+
+- name: Detect Observability deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: monitoring
+    name: prometheus
+  register: observability_check
+  ignore_errors: true
+  tags: install
+
+- name: Detect Istio deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: istio-system
+    name: istiod
+  register: istio_check
+  ignore_errors: true
+  tags: install
+
+- name: Detect Ceph deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: rook-ceph
+    name: rook-ceph-operator
+  register: ceph_check
+  ignore_errors: true
+  tags: install
+
+- name: Detect Flowise deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: flowise
+    name: flowise
+  register: flowise_check
+  ignore_errors: true
+  tags: install
+
+- name: Set actual deployment status
+  ansible.builtin.set_fact:
+    actual_keycloak: "{{ 'yes' if (keycloak_check.resources | default([]) | length > 0) else 'no' }}"
+    actual_apisix: "{{ 'yes' if (apisix_check.resources | default([]) | length > 0) else 'no' }}"
+    actual_genai_gateway: "{{ 'yes' if (genai_gateway_check.resources | default([]) | length > 0) else 'no' }}"
+    actual_flowise: "{{ 'yes' if (flowise_check.resources | default([]) | length > 0) else 'no' }}"
+    actual_observability: "{{ 'yes' if (observability_check.resources | default([]) | length > 0) else 'no' }}"
+    actual_istio: "{{ 'yes' if (istio_check.resources | default([]) | length > 0) else 'no' }}"
+    actual_ceph: "{{ 'yes' if (ceph_check.resources | default([]) | length > 0) else 'no' }}"
+  tags: install
+
+- name: Copy actual CPU calculator to optimizer pod
+  ansible.builtin.shell: |
+    kubectl cp {{ role_path }}/files/calculate_actual_infrastructure_cpus.sh \
+      kube-system/{{ optimizer_pod_name }}:/tmp/calculate_actual_infrastructure_cpus.sh
+  args:
+    executable: /bin/bash
+  register: copy_calculator
+  failed_when: copy_calculator.rc != 0
+  tags: install
+
+- name: Make CPU calculator executable
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: chmod +x /tmp/calculate_actual_infrastructure_cpus.sh
+  tags: install
+
+- name: Calculate actual infrastructure CPU usage
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: bash /tmp/calculate_actual_infrastructure_cpus.sh
+  register: actual_cpu_calculation
+  failed_when: actual_cpu_calculation.rc != 0
+  tags: install
+
+- name: Parse actual reserved CPU count
+  ansible.builtin.set_fact:
+    actual_reserved_cpus: "{{ actual_cpu_calculation.stdout | regex_search('INFRASTRUCTURE_RESERVED_CPUS=(\\d+)', '\\1') | first | int }}"
+  tags: install
+
+- name: Display actual deployment analysis
+  ansible.builtin.debug:
+    msg:
+      - "================================================================"
+      - "Actual Deployment Analysis (Real-Time Detection)"
+      - "================================================================"
+      - "Running Infrastructure Components:"
+      - "  - Keycloak: {{ actual_keycloak }}"
+      - "  - APISIX: {{ actual_apisix }}"
+      - "  - GenAI Gateway: {{ actual_genai_gateway }}"
+      - "  - Flowise: {{ actual_flowise }}"
+      - "  - Observability: {{ actual_observability }}"
+      - "  - Istio: {{ actual_istio }}"
+      - "  - Ceph: {{ actual_ceph }}"
+      - "================================================================"
+      - "CPU Usage Breakdown:"
+      - "{{ actual_cpu_calculation.stdout_lines | select('match', '^\\[INFO\\].*') | list | join('\n') }}"
+      - "================================================================"
+      - "Reserved CPUs (calculated from actual usage + 20% buffer):"
+      - "  Total: {{ actual_reserved_cpus }} CPUs"
+      - "================================================================"
+  tags: install
+
+- name: Get optimizer pod name
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: kube-system
+    label_selectors:
+      - app=node-topology-optimizer
+  register: optimizer_pods_info
+  tags: install
+
+- name: Set optimizer pod name
+  ansible.builtin.set_fact:
+    optimizer_pod_name: "{{ optimizer_pods_info.resources | selectattr('status.phase', 'equalto', 'Running') | map(attribute='metadata.name') | first }}"
+  tags: install
+
+- name: Copy advanced reserved CPU calculator to optimizer pod
+  ansible.builtin.shell: |
+    kubectl cp {{ role_path }}/files/compute_reserved_cpus_advanced.sh \
+      kube-system/{{ optimizer_pod_name }}:/tmp/compute_reserved_cpus_advanced.sh
+  args:
+    executable: /bin/bash
+  register: copy_result
+  failed_when: copy_result.rc != 0
+  tags: install
+
+- name: Make calculator script executable
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: chmod +x /tmp/compute_reserved_cpus_advanced.sh
+  tags: install
+
+- name: Calculate reserved CPUs using actual infrastructure count
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: bash /tmp/compute_reserved_cpus_advanced.sh --total {{ actual_reserved_cpus }} --strategy balanced --ht-strategy balanced
+  register: reserved_cpu_calculation
+  failed_when: reserved_cpu_calculation.rc != 0
+  tags: install
+
+- name: Parse reserved CPU list from output
+  ansible.builtin.set_fact:
+    nri_reserved_cpu_list: "{{ reserved_cpu_calculation.stdout | regex_search('NRI_RESERVED_CPU_LIST=(.+)', '\\1') | first }}"
+  tags: install
+
+- name: Validate reserved CPU list
+  ansible.builtin.assert:
+    that:
+      - nri_reserved_cpu_list is defined
+      - nri_reserved_cpu_list | length > 0
+      - nri_reserved_cpu_list is regex('[0-9,]+')
+    fail_msg: "Failed to parse reserved CPU list from calculator output"
+    success_msg: "Reserved CPU list parsed successfully"
+  tags: install
+
+- name: Calculate actual reserved CPU count
+  ansible.builtin.set_fact:
+    actual_reserved_count: "{{ (nri_reserved_cpu_list.split(',') | length) }}"
+  tags: install
+
+- name: Display reserved CPU configuration
+  ansible.builtin.debug:
+    msg:
+      - "================================================================"
+      - "Reserved CPU Configuration"
+      - "================================================================"
+      - "Target Reserved CPUs: {{ actual_reserved_cpus }}"
+      - "Actual Reserved CPUs: {{ actual_reserved_count }}"
+      - "Reserved CPU List: {{ nri_reserved_cpu_list }}"
+      - "Strategy: balanced (distributed across all NUMA nodes)"
+      - "================================================================"
+  tags: install
+
+- name: Export reserved CPU configuration
+  ansible.builtin.set_fact:
+    nri_target_reserved_cpus: "{{ actual_reserved_cpus }}"
+    nri_actual_reserved_count: "{{ actual_reserved_count }}"
+  tags: install
+
+- name: Calculate workload CPUs available
+  ansible.builtin.set_fact:
+    nri_workload_cpus: "{{ (nri_detected_total_cpus | int) - (actual_reserved_count | int) }}"
+    workload_cpus: "{{ (nri_detected_total_cpus | int) - (actual_reserved_count | int) }}"
+  when: nri_detected_total_cpus is defined
+  tags: install
+
+- name: Display workload CPU availability
+  ansible.builtin.debug:
+    msg:
+      - "Workload CPU Availability:"
+      - "  Total CPUs: {{ nri_detected_total_cpus | default('N/A') }}"
+      - "  Reserved CPUs: {{ actual_reserved_count }}"
+      - "  Available for Models: {{ nri_workload_cpus | default('N/A') }}"
+  when: nri_detected_total_cpus is defined
+  tags: install

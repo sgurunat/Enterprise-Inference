@@ -16,8 +16,19 @@ model_selection(){
                 echo "Proceeding to deploy models: $model_name_list"
             fi
         else
-            model_name_list=$(get_model_names)                       
+            model_name_list=$(get_model_names)
             echo "Proceeding with the setup of Large Language Model (LLM): $deploy_llm_models"
+        fi
+
+        # CPU requirement validation (fail-fast before deployment)
+        if [ "$cpu_or_gpu" = "c" ] && [ -n "$model_name_list" ]; then
+            echo "${BLUE}[INFO]${NC} Running CPU requirement pre-flight validation..."
+            if [ -f "$SCRIPT_DIR/lib/models/validate-cpu-requirements.sh" ]; then
+                source "$SCRIPT_DIR/lib/models/validate-cpu-requirements.sh"
+                validate_cpu_requirements_for_models "$model_name_list" "$cpu_or_gpu"
+            else
+                echo "${YELLOW}[WARNING]${NC} CPU validation script not found, skipping validation"
+            fi
         fi
         if [ "$deploy_llm_models" = "yes" ]; then
             if [ "$hugging_face_model_deployment" != "true" ]; then                        

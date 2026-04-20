@@ -21,11 +21,25 @@
 # Default Configuration
 # ============================================================================
 
-- name: Auto-compute nri_reserved_cpu_list if not provided
+- name: Check if using advanced balloon policy
+  ansible.builtin.set_fact:
+    use_advanced_policy: "{{ use_advanced_balloon_policy | default(false) | bool }}"
+  tags:
+    - install
+
+- name: Display policy mode
+  ansible.builtin.debug:
+    msg:
+      - "Policy Mode: {{ 'Advanced Multi-Model' if use_advanced_policy else 'Generic Single-Model' }}"
+  tags:
+    - install
+
+- name: Auto-compute nri_reserved_cpu_list if not provided (generic policy only)
   ansible.builtin.include_role:
     name: utils
     tasks_from: get_optimized_cpu_topology
   when:
+    - not use_advanced_policy
     - nri_reserved_cpu_list is not defined or (nri_reserved_cpu_list | string | length) == 0
 
 - name: Debug normalized nri_reserved_cpu_list
@@ -85,6 +99,7 @@
       - "Balloon Name: {{ generic_balloon.name }}"
       - "Match Expression: {{ generic_balloon.match_expression }}"
       - "==================================================================="
+  when: not use_advanced_policy
   tags:
     - install
 
@@ -277,7 +292,7 @@
     prometheus_enabled: "{{ enable_prometheus | default('false') }}"
   delegate_to: "{{ groups['kube_control_plane'][0] }}"
   run_once: true
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) and not use_advanced_policy
   tags:
     - install
 
@@ -314,14 +329,14 @@
   register: balloon_config_content
   delegate_to: "{{ groups['kube_control_plane'][0] }}"
   run_once: true
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) and not use_advanced_policy
   tags:
     - install
 
 - name: Parse generic balloon configuration
   ansible.builtin.set_fact:
     new_balloon_config: "{{ balloon_config_content.content | b64decode | from_yaml }}"
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) and not use_advanced_policy
   tags:
     - install
 
@@ -339,10 +354,17 @@
     - install
 
 
+- name: Generate advanced balloon configuration from template
+  ansible.builtin.set_fact:
+    updated_config: "{{ lookup('template', 'advanced-balloon-values.yaml.j2') | from_yaml }}"
+  when: use_advanced_policy
+  tags:
+    - install
+
 - name: Use complete template configuration directly
   ansible.builtin.set_fact:
     updated_config: "{{ new_balloon_config }}"
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) and not use_advanced_policy
   tags:
     - install
 
@@ -361,7 +383,7 @@
     state: present
   delegate_to: "{{ groups['kube_control_plane'][0] }}"
   run_once: true
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) or use_advanced_policy
   tags:
     - install
 
@@ -372,11 +394,11 @@
     mode: "0644"
   delegate_to: "{{ groups['kube_control_plane'][0] }}"
   run_once: true
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) or use_advanced_policy
   tags:
     - install
 
-- name: Deploy/Update NRI resource policy with generic balloon
+- name: Deploy/Update NRI resource policy
   ansible.builtin.command: >
     helm upgrade --install nri-resource-policy-balloons
     {{ nri_cpu_balloons.helm.repo_name }}/{{ nri_cpu_balloons.helm.chart_name }}
@@ -390,7 +412,7 @@
   register: helm_result
   delegate_to: "{{ groups['kube_control_plane'][0] }}"
   run_once: true
-  when: not vllm_balloon_exists or balloon_needs_update | default(false)
+  when: (not vllm_balloon_exists or balloon_needs_update | default(false)) or use_advanced_policy
   tags:
     - install
 

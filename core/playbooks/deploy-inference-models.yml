@@ -254,8 +254,85 @@
             - template_verification is defined
           run_once: true
           tags: always
-    - name: CPU Topology Detection and Optimization (for CPU deployments only)
+    - name: Check if advanced NRI balloon policy exists
       when: cpu_playbook == 'true' and balloon_policy_cpu == "enabled"
+      run_once: true
+      tags: always
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: ConfigMap
+        name: nri-resource-policy-balloons-config
+        namespace: kube-system
+      register: nri_config_check
+
+    - name: Set flag for advanced NRI policy
+      when: cpu_playbook == 'true' and balloon_policy_cpu == "enabled"
+      run_once: true
+      tags: always
+      ansible.builtin.set_fact:
+        has_advanced_nri: "{{ nri_config_check.resources | length > 0 and 'vllm-balloon-tp' in (nri_config_check.resources[0].data['values.yaml'] | default('')) }}"
+
+    - name: Use values from advanced NRI ConfigMap
+      when: cpu_playbook == 'true' and has_advanced_nri | default(false)
+      run_once: true
+      tags: always
+      block:
+        - name: Parse NRI ConfigMap
+          ansible.builtin.set_fact:
+            nri_config: "{{ nri_config_check.resources[0].data['values.yaml'] | from_yaml }}"
+
+        - name: Extract CPU values from NRI config
+          ansible.builtin.set_fact:
+            nri_reserved_cpu_list: "{{ nri_config.config.reservedResources.cpu | regex_replace('^cpuset:', '') }}"
+
+        - name: Detect physical CPUs from system
+          ansible.builtin.shell: |
+            logical=$(lscpu | grep "^CPU(s):" | head -1 | awk '{print $2}')
+            threads=$(lscpu | grep "Thread(s) per core:" | awk '{print $4}')
+            echo $((logical / threads))
+          register: physical_cpus
+
+        - name: Detect NUMA nodes
+          ansible.builtin.shell: |
+            lscpu | awk -F: '/NUMA node\(s\):/{print $2}' | tr -d ' '
+          register: numa_nodes
+
+        - name: Calculate topology from NRI config
+          ansible.builtin.set_fact:
+            calculated_topology:
+              total_sockets: 2
+              numa_nodes_per_socket: "{{ (numa_nodes.stdout | int) // 2 }}"
+              cpus_per_socket: "{{ (physical_cpus.stdout | int) // 2 }}"
+              is_single_node: false
+              reserved_cpus: "{{ nri_reserved_cpu_list.split(',') | length }}"
+              balloon_cpus: "{{ (physical_cpus.stdout | int) - (nri_reserved_cpu_list.split(',') | length) }}"
+              workload_cpus: "{{ (physical_cpus.stdout | int) - (nri_reserved_cpu_list.split(',') | length) }}"
+
+        - name: Set parallelism from NUMA
+          ansible.builtin.set_fact:
+            parallelism_config:
+              tensor_parallel_size: "{{ numa_nodes.stdout | int }}"
+              strategy: "tensor_parallel"
+
+        - name: Combine configs
+          ansible.builtin.set_fact:
+            cpu_deployment_config: "{{ calculated_topology | combine(parallelism_config) }}"
+
+        - name: Display advanced NRI configuration
+          ansible.builtin.debug:
+            msg:
+              - "==================================================================="
+              - "Using Advanced NRI Balloon Configuration"
+              - "==================================================================="
+              - "Source: Existing NRI ConfigMap (no re-detection needed)"
+              - "Physical CPUs: {{ physical_cpus.stdout }}"
+              - "NUMA Nodes: {{ numa_nodes.stdout }}"
+              - "Reserved CPUs: {{ calculated_topology.reserved_cpus }}"
+              - "Workload CPUs: {{ calculated_topology.workload_cpus }}"
+              - "==================================================================="
+
+    - name: CPU Topology Detection and Optimization (for CPU deployments only)
+      when: cpu_playbook == 'true' and balloon_policy_cpu == "enabled" and not (has_advanced_nri | default(false))
       run_once: true
       tags: always
       block:
@@ -484,7 +561,7 @@
                     restartPolicy: Never
                     containers:
                     - name: keycloak-setup
-                      image: ubuntu:22.04
+                      image: alpine/curl:latest
                       env: >-
                         {{
                           [
@@ -496,19 +573,13 @@
                             {'name': 'NO_PROXY',    'value': env_proxy.no_proxy    | default('')}
                           ] if (env_proxy is defined and env_proxy.http_proxy | default('') != '') else []
                         }}
-                      command: ["/bin/bash", "-c"]
+                      command: ["/bin/sh", "-c"]
                       args:
                         - |
                           set -e
 
-                          # Install dependencies
-                          export DEBIAN_FRONTEND=noninteractive
-                          apt-get update -qq
-                          apt-get install -y -qq curl jq
-
-                          # Copy script to writable location
-                          cp /scripts/keycloak-realmcreation.sh /tmp/keycloak-realmcreation.sh
-                          chmod +x /tmp/keycloak-realmcreation.sh
+                          # Install jq and bash (curl already in alpine/curl image)
+                          apk add --no-cache jq bash
 
                           # Wait for Keycloak to be ready with retry logic
                           MAX_RETRIES=30
@@ -548,9 +619,9 @@
                           echo "Waiting 15 seconds for Keycloak to stabilize..."
                           sleep 15
 
-                          # Run the realm creation script
+                          # Run the realm creation script directly from mounted volume
                           echo "Running Keycloak realm creation script..."
-                          /tmp/keycloak-realmcreation.sh \
+                          bash /scripts/keycloak-realmcreation.sh \
                             keycloak.default.svc.cluster.local:80 \
                             "{{ keycloak_admin_user }}" \
                             "{{ keycloak_admin_password }}" \
@@ -718,6 +789,13 @@
 
     - name: Deploy "{{ huggingface_model_id }}" LLM Model
       block:
+        - name: Load model configuration from benchmark database (HuggingFace ID deployment)
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "{{ huggingface_model_id }}"
+          tags: "install-{{ huggingface_model_deployment_name }}"
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource "{{ huggingface_model_id }}" from default namespace
           kubernetes.core.k8s:
             kind: Ingress
@@ -745,12 +823,12 @@
             {% endif %}
             {% if cpu_playbook == 'true' %}
               --values {{ remote_helm_charts_base }}/vllm/xeon-values.yaml
-              --set cpu_balloon_annotation="vllm-balloon"
+              --set cpu="{{ model_optimal_cpu_cores }}"
+              --set memory="{{ model_memory }}"
+              --set tensor_parallel_size={{ model_tensor_parallel_size }}
+              --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+              --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
               --set podLabels.name="vllm"
-              --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-              --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-              --set tensor_parallel_size={{ optimal_balloon_config.tensor_parallel_size | default(1) }}
-              --set pipeline_parallel_size={{ optimal_balloon_config.pipeline_parallel_size | default(1) }}
             {% elif gaudi_deployment|lower == "true" %}
               --set tensor_parallel_size={{ huggingface_tensor_parellel_size }}
               --values {{ gaudi_values_file }}
@@ -1971,6 +2049,13 @@
 
     - name: Deploy CPU based LLM model  llama 8b
       block:
+        - name: Load Llama 3.1 8B configuration from benchmark database
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "meta-llama/Llama-3.1-8B-Instruct"
+          tags: install-cpu-llama-8b
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource Llama8b from default namespace
           tags: install-cpu-llama-8b
           ignore_errors: yes
@@ -1998,12 +2083,13 @@
             --set svcmonitor.enabled="{{ vllm_metrics_enabled }}"
             --set global.HUGGINGFACEHUB_API_TOKEN={{ hugging_face_token }}
             {% if cpu_playbook == 'true' %}
-            --set cpu_balloon_annotation="vllm-balloon"
+            --set replicaCount={{ model_data_parallel_size }}
+            --set cpu="{{ (model_optimal_cpu_cores | int * 2) }}"
+            --set memory="{{ model_memory }}"
+            --set tensor_parallel_size={{ model_tensor_parallel_size }}
+            --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+            --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
             --set podLabels.name="vllm"
-            --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-            --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-            --set tensor_parallel_size={{ tensor_parallel_size | default(1) }}
-            --set pipeline_parallel_size={{ pipeline_parallel_size | default(1) }}
             {% endif %}
             {% if apisix_enabled %}
               --set apisix.enabled={{ apisix_enabled }}
@@ -2076,6 +2162,13 @@
 
     - name: Deploy CPU Deepseek R1 Distill Qwen 32b LLM model
       block:
+        - name: Load DeepSeek R1 Distill Qwen 32B configuration from benchmark database
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"
+          tags: install-cpu-deepseek-r1-distill-qwen-32b
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource  Deepseek R1 Distill Qwen 32b from default namespace
           tags: install-cpu-deepseek-r1-distill-qwen-32b
           ignore_errors: yes
@@ -2101,12 +2194,13 @@
             --set svcmonitor.enabled="{{ vllm_metrics_enabled }}"
             --set global.HUGGINGFACEHUB_API_TOKEN={{ hugging_face_token }}
             {% if cpu_playbook == 'true' %}
-            --set cpu_balloon_annotation="vllm-balloon"
+            --set replicaCount={{ model_data_parallel_size }}
+            --set cpu="{{ (model_optimal_cpu_cores | int * 2) }}"
+            --set memory="{{ model_memory }}"
+            --set tensor_parallel_size={{ model_tensor_parallel_size }}
+            --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+            --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
             --set podLabels.name="vllm"
-            --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-            --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-            --set tensor_parallel_size={{ model_paralletensor_parallel_size | default(1) }}
-            --set pipeline_parallel_size={{ pipeline_parallel_size | default(1) }}
             {% endif %}
             {% if apisix_enabled %}
               --set apisix.enabled={{ apisix_enabled }}
@@ -2178,6 +2272,13 @@
 
     - name: Deploy CPU Deepseek R1 Distill Llama 8B LLM model
       block:
+        - name: Load DeepSeek R1 Distill Llama 8B configuration from benchmark database
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "deepseek-ai/DeepSeek-R1-Distill-Llama-8B"
+          tags: install-cpu-deepseek-r1-distill-llama8b
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource Deepseek R1 Distill Llama 8B from default namespace
           tags: install-cpu-deepseek-r1-distill-llama8b
           ignore_errors: yes
@@ -2203,12 +2304,13 @@
             --set svcmonitor.enabled="{{ vllm_metrics_enabled }}"
             --set global.HUGGINGFACEHUB_API_TOKEN={{ hugging_face_token }}
             {% if cpu_playbook == 'true' %}
-            --set cpu_balloon_annotation="vllm-balloon"
+            --set replicaCount={{ model_data_parallel_size }}
+            --set cpu="{{ (model_optimal_cpu_cores | int * 2) }}"
+            --set memory="{{ model_memory }}"
+            --set tensor_parallel_size={{ model_tensor_parallel_size }}
+            --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+            --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
             --set podLabels.name="vllm"
-            --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-            --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-            --set tensor_parallel_size={{ tensor_parallel_size | default(1) }}
-            --set pipeline_parallel_size={{ pipeline_parallel_size | default(1) }}
             {% endif %}
             {% if apisix_enabled %}
               --set apisix.enabled={{ apisix_enabled }}
@@ -2283,6 +2385,13 @@
 
     - name: Deploy CPU Llama-3.2-3B LLM model
       block:
+        - name: Load Llama 3.2 3B configuration from benchmark database
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "meta-llama/Llama-3.2-3B-Instruct"
+          tags: install-cpu-llama-3-2-3b
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource Llama-3.2-3B from default namespace
           tags: install-cpu-llama-3-2-3b
           ignore_errors: yes
@@ -2308,12 +2417,13 @@
             --set svcmonitor.enabled="{{ vllm_metrics_enabled }}"
             --set global.HUGGINGFACEHUB_API_TOKEN={{ hugging_face_token }}
             {% if cpu_playbook == 'true' %}
-            --set cpu_balloon_annotation="vllm-balloon"
+            --set replicaCount={{ model_data_parallel_size }}
+            --set cpu="{{ (model_optimal_cpu_cores | int * 2) }}"
+            --set memory="{{ model_memory }}"
+            --set tensor_parallel_size={{ model_tensor_parallel_size }}
+            --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+            --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
             --set podLabels.name="vllm"
-            --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-            --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-            --set tensor_parallel_size={{ tensor_parallel_size | default(1) }}
-            --set pipeline_parallel_size={{ pipeline_parallel_size | default(1) }}
             {% endif %}
             {% if apisix_enabled %}
               --set apisix.enabled={{ apisix_enabled }}
@@ -2393,6 +2503,13 @@
 
     - name: Deploy CPU  Qwen-3-1-7B LLM model
       block:
+        - name: Load Qwen 3-1.7B configuration from benchmark database
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "Qwen/Qwen3-1.7B"
+          tags: install-cpu-qwen3-1-7b
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource Qwen-3-1-7B from default namespace
           tags: install-cpu-qwen3-1-7b
           ignore_errors: yes
@@ -2418,12 +2535,13 @@
             --set svcmonitor.enabled="{{ vllm_metrics_enabled }}"
             --set global.HUGGINGFACEHUB_API_TOKEN={{ hugging_face_token }}
             {% if cpu_playbook == 'true' %}
-            --set cpu_balloon_annotation="vllm-balloon"
+            --set replicaCount={{ model_data_parallel_size }}
+            --set cpu="{{ (model_optimal_cpu_cores | int * 2) }}"
+            --set memory="{{ model_memory }}"
+            --set tensor_parallel_size={{ model_tensor_parallel_size }}
+            --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+            --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
             --set podLabels.name="vllm"
-            --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-            --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-            --set tensor_parallel_size={{ tensor_parallel_size | default(1) }}
-            --set pipeline_parallel_size={{ pipeline_parallel_size | default(1) }}
             {% endif %}
             {% if apisix_enabled %}
               --set apisix.enabled={{ apisix_enabled }}
@@ -2498,6 +2616,13 @@
 
     - name: Deploy CPU  Qwen-3-4B LLM model
       block:
+        - name: Load Qwen 3-4B configuration from benchmark database
+          import_tasks: tasks/load-model-config.yml
+          vars:
+            model_id: "Qwen/Qwen3-4B-Instruct-2507"
+          tags: install-cpu-qwen3-4b
+          when: cpu_playbook == 'true'
+
         - name: Delete Ingress resource Qwen-3-4B from default namespace
           tags: install-cpu-qwen3-4b
           ignore_errors: yes
@@ -2523,12 +2648,13 @@
             --set svcmonitor.enabled="{{ vllm_metrics_enabled }}"
             --set global.HUGGINGFACEHUB_API_TOKEN={{ hugging_face_token }}
             {% if cpu_playbook == 'true' %}
-            --set cpu_balloon_annotation="vllm-balloon"
+            --set replicaCount={{ model_data_parallel_size }}
+            --set cpu="{{ (model_optimal_cpu_cores | int * 2) }}"
+            --set memory="{{ model_memory }}"
+            --set tensor_parallel_size={{ model_tensor_parallel_size }}
+            --set pipeline_parallel_size={{ model_pipeline_parallel_size }}
+            --set cpu_balloon_annotation="{{ model_cpu_balloon_annotation }}"
             --set podLabels.name="vllm"
-            --set cpu="{{ optimal_balloon_config.workload_cpus | default(8) }}"
-            --set memory="{{ optimal_memory_gb | default(8) }}Gi"
-            --set tensor_parallel_size={{ tensor_parallel_size | default(1) }}
-            --set pipeline_parallel_size={{ pipeline_parallel_size | default(1) }}
             {% endif %}
             {% if apisix_enabled %}
               --set apisix.enabled={{ apisix_enabled }}

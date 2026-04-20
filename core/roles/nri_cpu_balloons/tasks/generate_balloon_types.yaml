@@ -1,0 +1,227 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Generate dynamic balloon types based on node topology
+# Uses gen-balloon-types.py from NRI expert recommendations
+
+- name: Ensure node topology optimizer DaemonSet exists
+  kubernetes.core.k8s:
+    state: present
+    namespace: kube-system
+    definition:
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: node-topology-optimizer
+        namespace: kube-system
+      spec:
+        selector:
+          matchLabels:
+            app: node-topology-optimizer
+        template:
+          metadata:
+            labels:
+              app: node-topology-optimizer
+          spec:
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                  - matchExpressions:
+                    - key: ei-inference-eligible
+                      operator: In
+                      values: ["true"]
+            tolerations:
+              - operator: Exists
+            securityContext:
+              fsGroup: 2000
+              runAsGroup: 3000
+              runAsNonRoot: false
+              runAsUser: 0
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: ubuntu
+                image: ubuntu:22.04
+                env: >-
+                  {{
+                    [
+                      {'name': 'http_proxy',  'value': env_proxy.http_proxy  | default('')},
+                      {'name': 'https_proxy', 'value': env_proxy.https_proxy | default('')},
+                      {'name': 'HTTP_PROXY',  'value': env_proxy.http_proxy  | default('')},
+                      {'name': 'HTTPS_PROXY', 'value': env_proxy.https_proxy | default('')},
+                      {'name': 'no_proxy',    'value': env_proxy.no_proxy    | default('')},
+                      {'name': 'NO_PROXY',    'value': env_proxy.no_proxy    | default('')}
+                    ] if (env_proxy is defined and env_proxy.http_proxy | default('') != '') else []
+                  }}
+                command: ["/bin/sh", "-c"]
+                args:
+                  - |
+                    apt-get update -qq && \
+                    apt-get install -y -qq util-linux python3 > /dev/null 2>&1 && \
+                    sleep infinity
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  runAsUser: 0
+                  readOnlyRootFilesystem: false
+            restartPolicy: Always
+  tags: install
+
+- name: Wait for node topology optimizer pods to be ready
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: kube-system
+    label_selectors:
+      - app=node-topology-optimizer
+  register: optimizer_pods_info
+  until: >
+    optimizer_pods_info.resources | length > 0 and
+    (optimizer_pods_info.resources | selectattr('status.phase', 'equalto', 'Running') | list | length > 0)
+  retries: 30
+  delay: 10
+  tags: install
+
+- name: Wait additional time for packages to install
+  ansible.builtin.pause:
+    seconds: 30
+  tags: install
+
+- name: Get first running optimizer pod
+  ansible.builtin.set_fact:
+    optimizer_pod_name: "{{ optimizer_pods_info.resources | selectattr('status.phase', 'equalto', 'Running') | map(attribute='metadata.name') | first }}"
+  tags: install
+
+- name: Verify python3 is installed in optimizer pod
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: which python3
+  register: python3_check
+  retries: 5
+  delay: 10
+  until: python3_check.rc == 0
+  failed_when: false
+  tags: install
+
+- name: Display python3 check result
+  ansible.builtin.debug:
+    msg: "Python3 location: {{ python3_check.stdout }}"
+  when: python3_check.rc == 0
+  tags: install
+
+- name: Fail if python3 not available
+  ansible.builtin.fail:
+    msg: "Python3 is not installed in the optimizer pod. Package installation may have failed."
+  when: python3_check.rc != 0
+  tags: install
+
+- name: Copy gen-balloon-types.py to optimizer pod
+  ansible.builtin.shell: |
+    kubectl cp {{ role_path }}/files/gen-balloon-types.py \
+      kube-system/{{ optimizer_pod_name }}:/tmp/gen-balloon-types.py
+  args:
+    executable: /bin/bash
+  register: copy_result
+  failed_when: copy_result.rc != 0
+  tags: install
+
+- name: Make gen-balloon-types.py executable
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: chmod +x /tmp/gen-balloon-types.py
+  tags: install
+
+- name: Detect system topology
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: lscpu
+  register: lscpu_output
+  tags: install
+
+- name: Parse topology information (physical cores only)
+  ansible.builtin.set_fact:
+    detected_numa_nodes: "{{ lscpu_output.stdout | regex_search('NUMA node\\(s\\):\\s+(\\d+)', '\\1') | first | int }}"
+    detected_logical_cpus: "{{ lscpu_output.stdout | regex_search('^CPU\\(s\\):\\s+(\\d+)', '\\1', multiline=True) | first | int }}"
+    detected_threads_per_core: "{{ lscpu_output.stdout | regex_search('Thread\\(s\\) per core:\\s+(\\d+)', '\\1') | first | int }}"
+  tags: install
+
+- name: Calculate physical cores (excluding hyperthreading)
+  ansible.builtin.set_fact:
+    detected_total_cpus: "{{ (detected_logical_cpus | int) // (detected_threads_per_core | int) }}"
+  tags: install
+
+- name: Display detected topology
+  ansible.builtin.debug:
+    msg:
+      - "Detected System Topology:"
+      - "  Total CPUs: {{ detected_total_cpus }}"
+      - "  NUMA Nodes: {{ detected_numa_nodes }}"
+  tags: install
+
+- name: Determine maximum TP size based on NUMA nodes
+  ansible.builtin.set_fact:
+    max_tp_size: >-
+      {%- if detected_numa_nodes | int >= 8 -%}
+        8
+      {%- elif detected_numa_nodes | int >= 4 -%}
+        4
+      {%- elif detected_numa_nodes | int >= 2 -%}
+        2
+      {%- else -%}
+        1
+      {%- endif -%}
+  tags: install
+
+- name: Generate advanced balloon types using gen-balloon-types.py
+  kubernetes.core.k8s_exec:
+    namespace: kube-system
+    pod: "{{ optimizer_pod_name }}"
+    command: |
+      bash -c "INDENT=2 MAX_TP={{ max_tp_size }} python3 /tmp/gen-balloon-types.py"
+  register: generated_balloon_types
+  failed_when: generated_balloon_types.rc != 0
+  tags: install
+
+- name: Validate balloon types were generated
+  ansible.builtin.assert:
+    that:
+      - generated_balloon_types.stdout | length > 0
+      - "'vllm-balloon-tp1' in generated_balloon_types.stdout or 'vllm-balloon-tp2' in generated_balloon_types.stdout"
+    fail_msg: "Failed to generate balloon types - empty or invalid output"
+    success_msg: "Balloon types generated successfully"
+  tags: install
+
+- name: Save generated balloon types to temp file
+  ansible.builtin.copy:
+    content: "{{ generated_balloon_types.stdout }}"
+    dest: "/tmp/generated-balloon-types.yaml"
+    mode: '0644'
+  tags: install
+
+- name: Count generated balloon types
+  ansible.builtin.set_fact:
+    balloon_types_count: "{{ generated_balloon_types.stdout_lines | select('search', 'name:') | list | length }}"
+  tags: install
+
+- name: Display balloon generation summary
+  ansible.builtin.debug:
+    msg:
+      - "================================================================"
+      - "Balloon Types Generation Complete"
+      - "================================================================"
+      - "Generated {{ balloon_types_count }} balloon type definitions"
+      - "Max TP Size: {{ max_tp_size }}"
+      - "Balloon types saved to: /tmp/generated-balloon-types.yaml"
+      - "================================================================"
+  tags: install
+
+- name: Export balloon types for NRI deployment
+  ansible.builtin.set_fact:
+    nri_generated_balloon_types: "{{ generated_balloon_types.stdout }}"
+    nri_max_tp_size: "{{ max_tp_size }}"
+    nri_detected_numa_nodes: "{{ detected_numa_nodes }}"
+    nri_detected_total_cpus: "{{ detected_total_cpus }}"
+  tags: install

@@ -3,7 +3,7 @@
 
 deploy_nri_balloons_playbook() {
     if [ "$balloon_policy_cpu" = "enabled" ]; then
-        echo "Deploying CPU Optimization (NRI Balloons & Topology Detection)..."    
+        echo "Deploying CPU Optimization (NRI Balloons & Topology Detection)..."
         # Strict CPU deployment check
         if [[ "$cpu_or_gpu" != "c" ]]; then
             echo "${RED}Error: CPU optimization can only be deployed for CPU deployments${NC}"
@@ -11,7 +11,7 @@ deploy_nri_balloons_playbook() {
             echo "${RED}CPU optimization is specifically designed for CPU resource management${NC}"
             exit 1
         fi
-        
+
         if [ "$deploy_nri_balloon_policy" == "yes" ] || [ "$cpu_or_gpu" == "c" ]; then
             echo "${GREEN}Deploying CPU optimization with topology detection and NRI balloon policy${NC}"
             ansible-playbook -i "${INVENTORY_PATH}" playbooks/deploy-cpu-optimization.yml \
